@@ -1,0 +1,10 @@
+{
+    "name": "AssignedOnly",
+    "alias": "assignedonly",
+    "description": "Per-user toggle to only see assigned conversations.",
+    "version": "1.0.0",
+    "detached": true,
+    "providers": [
+        "Modules\\AssignedOnly\\Providers\\AssignedOnlyServiceProvider"
+    ]
+}
