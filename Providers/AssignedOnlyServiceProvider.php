@@ -5,6 +5,7 @@ namespace Modules\AssignedOnly\Providers;
 use App\Conversation;
 use App\Folder;
 use App\Follower;
+use App\Mailbox;
 use App\User;
 use Illuminate\Support\ServiceProvider;
 use Illuminate\Support\Facades\DB;
@@ -12,6 +13,7 @@ use Illuminate\Support\Facades\DB;
 class AssignedOnlyServiceProvider extends ServiceProvider
 {
     const PERM_ASSIGNED_ONLY = 100;
+    const PERM_SEE_ALL = 101;
     const TYPE_WATCHING = 42;
 
     /**
@@ -61,17 +63,22 @@ class AssignedOnlyServiceProvider extends ServiceProvider
     {
         $this->loadMigrationsFrom(__DIR__.'/../Database/Migrations');
         $this->loadRoutesFrom(__DIR__.'/../Http/routes.php');
+        $this->loadViewsFrom(__DIR__.'/../Resources/views', 'assignedonly');
 
         // ── Permissions integration ──────────────────────────────────
 
         \Eventy::addFilter('user_permissions.list', function ($permissions) {
             $permissions[] = self::PERM_ASSIGNED_ONLY;
+            $permissions[] = self::PERM_SEE_ALL;
             return $permissions;
         });
 
         \Eventy::addFilter('user_permissions.name', function ($name, $permission) {
             if ($permission == self::PERM_ASSIGNED_ONLY) {
                 return __('User can only see conversations assigned to them or that they watch');
+            }
+            if ($permission == self::PERM_SEE_ALL) {
+                return __('UNRESTRICTED — Can see ALL conversations in their mailboxes (overrides assigned-only restriction)');
             }
             return $name;
         }, 20, 2);
@@ -184,18 +191,69 @@ class AssignedOnlyServiceProvider extends ServiceProvider
                 ->exists();
         }, 20, 3);
 
-        // Folder listing for restricted users: only assigned (watched are in Watching folder now).
+        // Native folder listing for restricted users: assigned and watched conversations.
+        // Agents use Mine as their primary work queue, so watchers must be included
+        // here as well as in the optional Watching folder.
         \Eventy::addFilter('folder.only_assigned_condition', function ($applied, $query, $userId) {
             if ($applied) {
                 return $applied;
             }
-            $query->where('user_id', '=', $userId);
+            $query->where(function ($scope) use ($userId) {
+                $scope->where('conversations.user_id', '=', $userId)
+                    ->orWhereExists(function ($followerQuery) use ($userId) {
+                        $followerQuery->select(DB::raw(1))
+                            ->from('followers')
+                            ->whereColumn('followers.conversation_id', 'conversations.id')
+                            ->where('followers.user_id', $userId);
+                    });
+            });
             return true;
         }, 20, 3);
 
+        // FreeScout's final subscription guard removes every assigned-only user
+        // who is not the primary assignee. Re-add explicit followers for the
+        // followed-conversation event after that guard has run.
+        \Eventy::addFilter('subscription.users_to_notify', function ($usersToNotify, $eventType, $events, $thread) {
+            if (!in_array(\App\Subscription::EVENT_FOLLOWED_CONVERSATION_UPDATED, $events, true)) {
+                return $usersToNotify;
+            }
+
+            $conversation = $thread->conversation;
+            if (!$conversation) {
+                return $usersToNotify;
+            }
+
+            $followers = User::query()
+                ->whereIn('id', Follower::where('conversation_id', $conversation->id)->pluck('user_id'))
+                ->where('status', User::STATUS_ACTIVE)
+                ->get();
+
+            if ($followers->isEmpty()) {
+                return $usersToNotify;
+            }
+
+            $subscriptions = \App\Subscription::whereIn('user_id', $followers->pluck('id'))
+                ->where('event', \App\Subscription::EVENT_FOLLOWED_CONVERSATION_UPDATED)
+                ->whereIn('medium', \App\Subscription::$mediums)
+                ->get()
+                ->groupBy('medium');
+
+            foreach ($subscriptions as $medium => $mediumSubscriptions) {
+                $existing = collect($usersToNotify[$medium] ?? []);
+                $watchers = $followers->whereIn('id', $mediumSubscriptions->pluck('user_id'));
+                $usersToNotify[$medium] = $existing
+                    ->merge($watchers)
+                    ->unique('id')
+                    ->values()
+                    ->all();
+            }
+
+            return $usersToNotify;
+        }, 20, 4);
+
         // Folder counts for restricted users.
         \Eventy::addFilter('folder.count', function ($count, $folder, $counter, $folders) {
-            if (\Helper::isConsole()) {
+            if (\Helper::isConsole() && !auth()->user()) {
                 return $count;
             }
             $user = auth()->user();
@@ -219,6 +277,23 @@ class AssignedOnlyServiceProvider extends ServiceProvider
                     ->count();
             }
 
+            // Mine is the restricted agent's primary work queue.
+            if ($folder->type == Folder::TYPE_MINE && $user->canSeeOnlyAssignedConversations()) {
+                return Conversation::where('mailbox_id', $folder->mailbox_id)
+                    ->where('state', Conversation::STATE_PUBLISHED)
+                    ->whereIn('status', [Conversation::STATUS_ACTIVE, Conversation::STATUS_PENDING])
+                    ->where(function ($scope) use ($user) {
+                        $scope->where('conversations.user_id', $user->id)
+                            ->orWhereExists(function ($followerQuery) use ($user) {
+                                $followerQuery->select(DB::raw(1))
+                                    ->from('followers')
+                                    ->whereColumn('followers.conversation_id', 'conversations.id')
+                                    ->where('followers.user_id', $user->id);
+                            });
+                    })
+                    ->count();
+            }
+
             // Rest is for restricted users only.
             if (!$user->canSeeOnlyAssignedConversations()) {
                 return $count;
@@ -235,9 +310,17 @@ class AssignedOnlyServiceProvider extends ServiceProvider
                 return $count;
             }
 
-            // Only count conversations assigned to this user.
+            // Count conversations assigned to or watched by this user.
             $query = Conversation::where('mailbox_id', $folder->mailbox_id)
-                ->where('user_id', $user->id);
+                ->where(function ($scope) use ($user) {
+                    $scope->where('conversations.user_id', $user->id)
+                        ->orWhereExists(function ($followerQuery) use ($user) {
+                            $followerQuery->select(DB::raw(1))
+                                ->from('followers')
+                                ->whereColumn('followers.conversation_id', 'conversations.id')
+                                ->where('followers.user_id', $user->id);
+                        });
+                });
 
             if ($folder->type == Folder::TYPE_CLOSED) {
                 $query->where('state', Conversation::STATE_PUBLISHED)
@@ -320,10 +403,64 @@ class AssignedOnlyServiceProvider extends ServiceProvider
             }
         }, 20, 2);
 
+        // ── Access Audit sidebar link on user profile ──────────────
+
+        \Eventy::addAction('user.profile.menu.after_profile', function ($user) {
+            $admin = auth()->user();
+            if (!$admin || !$admin->isAdmin()) {
+                return;
+            }
+            $active = request()->is('*/access-audit/*') ? 'class="active"' : '';
+            echo '<li ' . $active . '><a href="' . url('/assignedonly/access-audit/' . $user->id) . '">'
+                . '<i class="glyphicon glyphicon-eye-open"></i> ' . __('Access Audit')
+                . '</a></li>';
+        }, 20, 1);
+
         // ── JavaScript (registered via proper hook to respect CSP) ──
 
         \Eventy::addAction('javascript', function () {
+            $admin = auth()->user();
+            // Build unrestricted users alert for /users page
+            $unrestrictedAlert = '';
+            if ($admin && $admin->isAdmin()) {
+                $restrictedIds = array_filter(explode(',', config('app.show_only_assigned_conversations') ?? ''));
+                $nonAdminUsers = User::where('role', User::ROLE_USER)->get(['id', 'first_name', 'last_name']);
+                $unrestricted = [];
+                foreach ($nonAdminUsers as $u) {
+                    if (!in_array($u->id, $restrictedIds)) {
+                        $unrestricted[] = e($u->getFullName());
+                    }
+                }
+                if (!empty($unrestricted)) {
+                    $names = implode(', ', $unrestricted);
+                    $unrestrictedAlert = '<div class="alert alert-danger" style="margin-top:20px;border:2px solid #d9534f;padding:15px;font-size:14px;">'
+                        . '<i class="glyphicon glyphicon-exclamation-sign" style="margin-right:8px;font-size:18px;"></i>'
+                        . '<strong>SECURITY WARNING:</strong> The following non-admin users can see ALL conversations in their mailboxes '
+                        . '(not restricted to assigned/watching only):<br><br>'
+                        . '<strong style="color:#d9534f;">' . $names . '</strong><br><br>'
+                        . '<small>Go to each user\'s <strong>Permissions</strong> page and enable '
+                        . '"User can only see conversations assigned to them or that they watch".</small>'
+                        . '</div>';
+                }
+            }
             ?>
+            // Style the "UNRESTRICTED" permission label in red
+            var $seeAllLabel = $('label[for="user_permission_101"]');
+            if ($seeAllLabel.length) {
+                $seeAllLabel.find('span').css({
+                    'color': '#d9534f',
+                    'font-weight': '700',
+                    'font-size': '14px'
+                });
+                $seeAllLabel.closest('.control-group').css({
+                    'background': '#fef2f2',
+                    'border': '2px solid #fecaca',
+                    'border-radius': '6px',
+                    'padding': '10px 14px',
+                    'margin-top': '12px'
+                });
+            }
+
             if (!window._aoBound) {
                 window._aoBound = true;
                 $(document).on('click', '.ao-toggle-watcher', function(e) {
@@ -355,6 +492,13 @@ class AssignedOnlyServiceProvider extends ServiceProvider
                         }
                     });
                 });
+
+                // Inject security alert on /users page
+                <?php if (!empty($unrestrictedAlert)): ?>
+                if ($('#users-list').length) {
+                    $('#users-list').after(<?php echo json_encode($unrestrictedAlert); ?>);
+                }
+                <?php endif; ?>
             }
             <?php
         });
@@ -371,7 +515,8 @@ class AssignedOnlyServiceProvider extends ServiceProvider
             $ids = [];
             foreach ($users as $user) {
                 $perms = json_decode($user->permissions, true);
-                if (!empty($perms[self::PERM_ASSIGNED_ONLY])) {
+                // Restrict unless they have the explicit "see all" override
+                if (!empty($perms[self::PERM_ASSIGNED_ONLY]) && empty($perms[self::PERM_SEE_ALL])) {
                     $ids[] = $user->id;
                 }
             }
